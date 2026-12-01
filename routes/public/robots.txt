@@ -2,3 +2,6 @@ User-agent: *
 Allow: /
 Disallow: /admin
 Disallow: /employee
+Disallow: /api/
+
+Sitemap: https://www.nextstep-immigration.com/sitemap.xml

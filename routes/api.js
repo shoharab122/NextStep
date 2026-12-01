@@ -18,6 +18,20 @@ catch (e) { console.warn('[captcha] svg-captcha not installed - using built-in f
 
 const router = express.Router();
 
+// Perf: whenever an admin successfully changes anything, drop the public
+// cache so the website reflects it on the very next page load.
+router.use((req, res, next) => {
+  if (req.path.startsWith('/admin') || req.path.startsWith('/auth') || req.path.startsWith('/messages')) {
+    res.set('Cache-Control', 'no-store');
+  }
+  if (req.method !== 'GET' && req.path.startsWith('/admin')) {
+    res.on('finish', () => {
+      if (res.statusCode < 400) publicCache.clear();
+    });
+  }
+  next();
+});
+
 // ---------------------------------------------------------------------------
 // Single shared PostgreSQL pool for the whole app (server.js reuses this —
 // no more duplicate Pool instances).
@@ -26,8 +40,33 @@ const pool = new Pool({
   connectionString: process.env.DATABASE_URL,
   ssl: process.env.DATABASE_URL && process.env.DATABASE_URL.includes('localhost')
     ? false
-    : { rejectUnauthorized: false }
+    : { rejectUnauthorized: false },
+  // Perf: keep a small set of warm connections ready instead of reconnecting.
+  max: Number(process.env.PG_POOL_MAX) || 10,
+  idleTimeoutMillis: 30000,
+  connectionTimeoutMillis: 10000,
+  keepAlive: true,
 });
+// An idle client error (e.g. the DB restarts) must never crash the server.
+pool.on('error', (err) => console.error('PostgreSQL pool error:', err.message));
+
+// ---------------------------------------------------------------------------
+// Perf: tiny in-memory cache for the PUBLIC read-only endpoints the homepage
+// calls on every visit (events, destinations, success stories, settings, job
+// posts). Saves a database round-trip per visitor. Any successful admin
+// change clears it instantly, and entries expire after 60s anyway, so the
+// public site never shows stale content for long.
+// ---------------------------------------------------------------------------
+const PUBLIC_CACHE_TTL_MS = 60 * 1000;
+const publicCache = new Map(); // key -> { exp, data }
+
+async function cachedPublic(key, loader) {
+  const hit = publicCache.get(key);
+  if (hit && hit.exp > Date.now()) return hit.data;
+  const data = await loader();
+  publicCache.set(key, { exp: Date.now() + PUBLIC_CACHE_TTL_MS, data });
+  return data;
+}
 
 // ---------------------------------------------------------------------------
 // Cloudinary + multer (certificate uploads)
@@ -450,6 +489,18 @@ const studyPromoImageUpload = multer({
         ADD COLUMN IF NOT EXISTS is_suspended BOOLEAN NOT NULL DEFAULT false;
     `);
 
+    // Email verification. Accounts that existed before this feature are
+    // marked verified once (they were created under the old rules); every
+    // new password sign-up must confirm its email.
+    await pool.query(`
+      ALTER TABLE users
+        ADD COLUMN IF NOT EXISTS email_verified BOOLEAN,
+        ADD COLUMN IF NOT EXISTS email_verify_token_hash TEXT,
+        ADD COLUMN IF NOT EXISTS email_verify_expires TIMESTAMP;
+    `);
+    await pool.query('UPDATE users SET email_verified = true WHERE email_verified IS NULL');
+    await pool.query('ALTER TABLE users ALTER COLUMN email_verified SET DEFAULT false');
+
     // Direct messaging between a customer account and NSI staff/admin.
     await pool.query(`
       CREATE TABLE IF NOT EXISTS customer_messages (
@@ -461,6 +512,34 @@ const studyPromoImageUpload = multer({
         created_at TIMESTAMP DEFAULT NOW()
       );
     `);
+
+    // -------------------------------------------------------------------
+    // Perf: indexes for the columns every list/filter/lookup uses. Safe to
+    // run on every start (IF NOT EXISTS); they make admin lists, profile
+    // pages and the messaging inbox fast as the tables grow.
+    // -------------------------------------------------------------------
+    const indexes = [
+      'CREATE INDEX IF NOT EXISTS idx_contacts_created_at ON contacts (created_at DESC)',
+      'CREATE INDEX IF NOT EXISTS idx_student_apps_created_at ON student_applications (created_at DESC)',
+      'CREATE INDEX IF NOT EXISTS idx_student_apps_status ON student_applications (status)',
+      'CREATE INDEX IF NOT EXISTS idx_jobseeker_apps_created_at ON jobseeker_applications (created_at DESC)',
+      'CREATE INDEX IF NOT EXISTS idx_jobseeker_apps_user_id ON jobseeker_applications (user_id)',
+      'CREATE INDEX IF NOT EXISTS idx_jobseeker_apps_job_post_id ON jobseeker_applications (job_post_id)',
+      'CREATE INDEX IF NOT EXISTS idx_employer_inq_created_at ON employer_inquiries (created_at DESC)',
+      'CREATE INDEX IF NOT EXISTS idx_employer_inq_user_id ON employer_inquiries (user_id)',
+      'CREATE INDEX IF NOT EXISTS idx_users_google_id ON users (google_id)',
+      'CREATE INDEX IF NOT EXISTS idx_users_email_lower ON users (LOWER(email))',
+      'CREATE INDEX IF NOT EXISTS idx_users_verify_token ON users (email_verify_token_hash)',
+      'CREATE INDEX IF NOT EXISTS idx_users_role_created ON users (role, created_at DESC)',
+      'CREATE INDEX IF NOT EXISTS idx_cust_msgs_user_id_id ON customer_messages (user_id, id)',
+      'CREATE INDEX IF NOT EXISTS idx_cust_msgs_unread ON customer_messages (user_id, sender, is_read)',
+      'CREATE INDEX IF NOT EXISTS idx_job_posts_active_created ON job_posts (is_active, created_at DESC)',
+      'CREATE INDEX IF NOT EXISTS idx_expenses_date ON expenses (expense_date DESC, id DESC)',
+      'CREATE INDEX IF NOT EXISTS idx_invoices_date ON invoices (invoice_date DESC, id DESC)',
+    ];
+    for (const sql of indexes) {
+      try { await pool.query(sql); } catch (e) { console.warn('Index skipped:', e.message); }
+    }
 
     console.log('Connected to PostgreSQL — contacts, student_applications, jobseeker_applications, employer_inquiries, users, customer_messages, events, destinations, site_settings, invoices & todos tables ready.');
   } catch (err) {
@@ -480,26 +559,154 @@ const transporter = nodemailer.createTransport({
 });
 
 // ---------------------------------------------------------------------------
+// SECURITY HELPERS
+// ---------------------------------------------------------------------------
+const JWT_ALG = 'HS256';
+const ADMIN_AUDIENCE = 'nsi-admin';
+const CUSTOMER_AUDIENCE = 'nsi-customer';
+const CUSTOMER_TOKEN_TTL = '30d';
+const CUSTOMER_TOKEN_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000; // also caps old 365-day tokens
+const MIN_PASSWORD_LENGTH = 8;
+const PUBLIC_BASE_URL = (process.env.PUBLIC_BASE_URL || 'https://www.nextstep-immigration.com').replace(/\/+$/, '');
+
+if (process.env.JWT_SECRET && process.env.JWT_SECRET.length < 32) {
+  console.warn('[security] JWT_SECRET is shorter than 32 characters. Use a long random value, e.g.: node -e "console.log(require(\'crypto\').randomBytes(48).toString(\'hex\'))"');
+}
+
+// Email verification is enforced whenever the server can actually send email.
+// Set REQUIRE_EMAIL_VERIFICATION=false to turn it off.
+function emailVerificationRequired() {
+  if (String(process.env.REQUIRE_EMAIL_VERIFICATION).toLowerCase() === 'false') return false;
+  return Boolean(process.env.EMAIL_USER && process.env.EMAIL_PASS);
+}
+
+const EMAIL_RE = /^[^\s@<>()[\]\\,;:"]+@[^\s@<>()[\]\\,;:"]+\.[^\s@<>()[\]\\,;:"]{2,}$/;
+function normalizeEmail(v) {
+  return typeof v === 'string' ? v.trim().toLowerCase() : '';
+}
+function isValidEmail(v) {
+  return typeof v === 'string' && v.length <= 254 && EMAIL_RE.test(v);
+}
+// Returns an error message if any field is longer than allowed, else null.
+function tooLong(fields) {
+  for (const [label, value, max] of fields) {
+    if (value !== undefined && value !== null && String(value).length > max) {
+      return `${label} is too long (max ${max} characters).`;
+    }
+  }
+  return null;
+}
+
+function bearerToken(req) {
+  const authHeader = req.headers.authorization || '';
+  return authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : null;
+}
+
+function signCustomerToken(user) {
+  return jwt.sign(
+    { id: user.id, role: user.role, email: user.email },
+    process.env.JWT_SECRET,
+    { algorithm: JWT_ALG, expiresIn: CUSTOMER_TOKEN_TTL, audience: CUSTOMER_AUDIENCE }
+  );
+}
+
+// Verifies a customer token. Accepts tokens issued before this update (no
+// audience) but never an admin token, and never anything older than 30 days.
+function verifyCustomerToken(token) {
+  const payload = jwt.verify(token, process.env.JWT_SECRET, { algorithms: [JWT_ALG] });
+  if (payload.aud && payload.aud !== CUSTOMER_AUDIENCE) throw new Error('wrong audience');
+  if (payload.role !== 'jobseeker' && payload.role !== 'employer') throw new Error('not a customer token');
+  if (!Number.isInteger(payload.id)) throw new Error('bad subject');
+  if (!payload.iat || payload.iat * 1000 < Date.now() - CUSTOMER_TOKEN_MAX_AGE_MS) throw new Error('token too old');
+  return payload;
+}
+
+// Simple in-memory rate limiter (per process). `key` decides what is counted
+// (IP by default). Old entries are cleaned up automatically.
+function rateLimit({ windowMs, max, key, message }) {
+  const hits = new Map();
+  const MAX_KEYS = 50000;
+  setInterval(() => {
+    const cutoff = Date.now() - windowMs;
+    for (const [k, arr] of hits) {
+      const recent = arr.filter((t) => t > cutoff);
+      if (recent.length) hits.set(k, recent); else hits.delete(k);
+    }
+  }, Math.min(windowMs, 5 * 60 * 1000)).unref();
+
+  return (req, res, next) => {
+    const k = (key ? key(req) : req.ip) || req.ip || 'unknown';
+    const now = Date.now();
+    const recent = (hits.get(k) || []).filter((t) => now - t < windowMs);
+    if (recent.length >= max) {
+      res.set('Retry-After', String(Math.ceil((recent[0] + windowMs - now) / 1000)));
+      return res.status(429).json({ error: message || 'Too many requests. Please wait a few minutes and try again.' });
+    }
+    recent.push(now);
+    hits.set(k, recent);
+    if (hits.size > MAX_KEYS) hits.delete(hits.keys().next().value);
+    next();
+  };
+}
+
+const limitCaptcha       = rateLimit({ windowMs: 15 * 60 * 1000, max: 60 });
+const limitAdminLogin    = rateLimit({ windowMs: 15 * 60 * 1000, max: 10, message: 'Too many login attempts. Please wait 15 minutes and try again.' });
+const limitLoginByIp     = rateLimit({ windowMs: 15 * 60 * 1000, max: 20, message: 'Too many login attempts. Please wait 15 minutes and try again.' });
+const limitLoginByEmail  = rateLimit({ windowMs: 15 * 60 * 1000, max: 8, key: (req) => 'e:' + normalizeEmail(req.body && req.body.email), message: 'Too many login attempts for this account. Please wait 15 minutes and try again.' });
+const limitSignup        = rateLimit({ windowMs: 60 * 60 * 1000, max: 10, message: 'Too many sign-up attempts. Please try again later.' });
+const limitGoogle        = rateLimit({ windowMs: 15 * 60 * 1000, max: 30 });
+const limitResendVerify  = rateLimit({ windowMs: 60 * 60 * 1000, max: 5, message: 'Too many requests. Please check your inbox (and spam folder) or try again later.' });
+const limitContact       = rateLimit({ windowMs: 10 * 60 * 1000, max: 6, message: 'Too many messages from this connection. Please try again later.' });
+const limitApplications  = rateLimit({ windowMs: 60 * 60 * 1000, max: 8, message: 'Too many submissions from this connection. Please try again later.' });
+const limitMessages      = rateLimit({ windowMs: 10 * 60 * 1000, max: 30, key: (req) => 'u:' + (req.user && req.user.id), message: 'You are sending messages too quickly. Please wait a moment.' });
+const limitAvatar        = rateLimit({ windowMs: 60 * 60 * 1000, max: 10, key: (req) => 'u:' + (req.user && req.user.id), message: 'Too many photo uploads. Please try again later.' });
+
+// --- Email verification -----------------------------------------------------
+function hashToken(t) {
+  return crypto.createHash('sha256').update(t).digest('hex');
+}
+
+async function sendVerificationEmail(user) {
+  const token = crypto.randomBytes(32).toString('hex');
+  await pool.query(
+    `UPDATE users SET email_verify_token_hash = $1, email_verify_expires = NOW() + INTERVAL '24 hours' WHERE id = $2`,
+    [hashToken(token), user.id]
+  );
+  const link = `${PUBLIC_BASE_URL}/api/auth/verify-email?token=${token}`;
+  const name = user.full_name || user.contact_name || user.company_name || '';
+  await transporter.sendMail({
+    from: `"NextStep Immigration" <${process.env.EMAIL_USER}>`,
+    to: user.email,
+    subject: 'Confirm your email — NextStep Immigration',
+    text: `Hi ${name},\n\nPlease confirm your email address to activate your NextStep Immigration account:\n\n${link}\n\nThis link is valid for 24 hours.\n\nIf you did not create this account, simply ignore this email — nothing will be activated.\n\nNextStep Immigration`,
+  });
+}
+
+// ---------------------------------------------------------------------------
 // Admin auth
 //
 // Set these in .env:
-//   JWT_SECRET=<long random string>
+//   JWT_SECRET=<long random string, at least 32 characters>
 //   ADMIN_USERNAME=youradmin
 //   ADMIN_PASSWORD_HASH=<bcrypt hash — generate with the snippet below>
 //
 // To generate a hash, run this once locally:
-//   node -e "console.log(require('bcryptjs').hashSync('your-password', 10))"
+//   node -e "console.log(require('bcryptjs').hashSync('your-password', 12))"
 // and paste the output into ADMIN_PASSWORD_HASH.
 // ---------------------------------------------------------------------------
 function requireAdmin(req, res, next) {
-  const authHeader = req.headers.authorization || '';
-  const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7) : null;
-
+  const token = bearerToken(req);
   if (!token) {
     return res.status(401).json({ error: 'Missing or invalid authorization header.' });
   }
   try {
-    req.admin = jwt.verify(token, process.env.JWT_SECRET);
+    // Only tokens issued by /admin/login are accepted here — a customer
+    // (jobseeker/employer) token is rejected even though it shares the secret.
+    const payload = jwt.verify(token, process.env.JWT_SECRET, { algorithms: [JWT_ALG], audience: ADMIN_AUDIENCE });
+    if (payload.role !== 'admin' || payload.username !== process.env.ADMIN_USERNAME) {
+      throw new Error('not an admin token');
+    }
+    req.admin = payload;
     next();
   } catch (err) {
     return res.status(401).json({ error: 'Invalid or expired session. Please log in again.' });
@@ -580,7 +787,7 @@ function fallbackCaptchaSvg(word) {
     + `<rect width="100%" height="100%" fill="#F6F4EE"/>${parts.join('')}</svg>`;
 }
 
-router.get('/admin/captcha', (req, res) => {
+router.get('/admin/captcha', limitCaptcha, (req, res) => {
   try {
     const word = randomCaptchaWord();
     let svg;
@@ -602,10 +809,18 @@ router.get('/admin/captcha', (req, res) => {
   }
 });
 
-router.post('/admin/login', async (req, res) => {
-  const { username, password, captchaId, captcha } = req.body;
+// Used so a wrong username takes as long as a wrong password (no username probing).
+const DUMMY_BCRYPT_HASH = bcrypt.hashSync('nsi-dummy-password-' + crypto.randomBytes(8).toString('hex'), 10);
+function safeEqualStrings(a, b) {
+  const ha = crypto.createHash('sha256').update(String(a)).digest();
+  const hb = crypto.createHash('sha256').update(String(b)).digest();
+  return crypto.timingSafeEqual(ha, hb);
+}
 
-  if (!username || !password) {
+router.post('/admin/login', limitAdminLogin, async (req, res) => {
+  const { username, password, captchaId, captcha } = req.body || {};
+
+  if (!username || !password || typeof username !== 'string' || typeof password !== 'string') {
     return res.status(400).json({ error: 'Username and password are required.' });
   }
   // Check the captcha first (cheap) so bots can't burn CPU on bcrypt.
@@ -616,18 +831,24 @@ router.post('/admin/login', async (req, res) => {
     console.error('Admin auth is not configured — missing JWT_SECRET / ADMIN_USERNAME / ADMIN_PASSWORD_HASH.');
     return res.status(500).json({ error: 'Admin login is not configured on the server.' });
   }
+  if (password.length > 200) {
+    return res.status(401).json({ error: 'Invalid username or password.' });
+  }
 
   try {
-    const validUsername = username === process.env.ADMIN_USERNAME;
-    const validPassword = validUsername
-      ? await bcrypt.compare(password, process.env.ADMIN_PASSWORD_HASH)
-      : false;
+    const validUsername = safeEqualStrings(username, process.env.ADMIN_USERNAME);
+    const validPassword = await bcrypt.compare(password, validUsername ? process.env.ADMIN_PASSWORD_HASH : DUMMY_BCRYPT_HASH);
 
     if (!validUsername || !validPassword) {
+      console.warn(`[security] Failed admin login from ${req.ip}`);
       return res.status(401).json({ error: 'Invalid username or password.' });
     }
 
-    const token = jwt.sign({ username }, process.env.JWT_SECRET, { expiresIn: '12h' });
+    const token = jwt.sign(
+      { username: process.env.ADMIN_USERNAME, role: 'admin' },
+      process.env.JWT_SECRET,
+      { algorithm: JWT_ALG, expiresIn: '12h', audience: ADMIN_AUDIENCE }
+    );
     res.json({ token, expiresIn: '12h' });
   } catch (err) {
     console.error('Admin login error:', err.message);
@@ -645,22 +866,13 @@ router.get('/admin/me', requireAdmin, (req, res) => {
 //
 // Set in .env:
 //   GOOGLE_CLIENT_ID=<OAuth 2.0 Web Client ID from Google Cloud Console>
-//
-// NOTE: This assumes a `users` table shared by jobseekers and employers with
-// (at least) these columns: id, role ('jobseeker' | 'employer'), email,
-// full_name, company_name, contact_name, google_id, password_hash (nullable
-// for Google-only accounts). Adjust the column names/queries below to match
-// your actual schema — this file didn't include the existing
-// /auth/login /auth/jobseeker/signup /auth/employer/signup /auth/me routes,
-// so this endpoint is written to match the shape employee.html expects
-// (a { token, user } JSON response, same as the password login).
 // ---------------------------------------------------------------------------
 const googleClient = new OAuth2Client(process.env.GOOGLE_CLIENT_ID);
 
-router.post('/auth/google', async (req, res) => {
-  const { credential, role } = req.body;
+router.post('/auth/google', limitGoogle, async (req, res) => {
+  const { credential, role } = req.body || {};
 
-  if (!credential) {
+  if (!credential || typeof credential !== 'string') {
     return res.status(400).json({ error: 'Missing Google credential.' });
   }
   if (!process.env.GOOGLE_CLIENT_ID || !process.env.JWT_SECRET) {
@@ -675,24 +887,29 @@ router.post('/auth/google', async (req, res) => {
       audience: process.env.GOOGLE_CLIENT_ID,
     });
     const payload = ticket.getPayload();
-    const { sub: googleId, email, name, email_verified } = payload;
+    const { sub: googleId, name, email_verified } = payload;
+    const email = normalizeEmail(payload.email);
 
-    if (!email_verified) {
+    if (!email_verified || !email) {
       return res.status(401).json({ error: 'Google account email is not verified.' });
     }
 
     // Look up by google_id first, then fall back to matching email
     // (lets someone who already signed up with a password link their account).
     let { rows } = await pool.query(
-      'SELECT * FROM users WHERE google_id = $1 OR email = $2 LIMIT 1',
+      'SELECT * FROM users WHERE google_id = $1 OR LOWER(email) = $2 ORDER BY (google_id = $1) DESC NULLS LAST LIMIT 1',
       [googleId, email]
     );
     let user = rows[0];
 
+    if (user && user.is_suspended) {
+      return res.status(403).json({ error: 'This account has been suspended. Please contact NextStep Immigration for help.' });
+    }
+
     if (!user) {
       const insertResult = await pool.query(
-        `INSERT INTO users (role, email, google_id, full_name, company_name, contact_name, created_at)
-         VALUES ($1, $2, $3, $4, $5, $6, NOW())
+        `INSERT INTO users (role, email, google_id, full_name, company_name, contact_name, email_verified, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6, true, NOW())
          RETURNING *`,
         [
           safeRole,
@@ -706,19 +923,27 @@ router.post('/auth/google', async (req, res) => {
       user = insertResult.rows[0];
     } else if (!user.google_id) {
       // Existing password account signing in with Google for the first time — link it.
+      // If that account never proved it owns the email, someone else may have
+      // registered it: remove the unproven password so only the real owner
+      // (who just proved it via Google) can get in.
       const updateResult = await pool.query(
-        'UPDATE users SET google_id = $1 WHERE id = $2 RETURNING *',
+        `UPDATE users SET google_id = $1,
+                password_hash = CASE WHEN email_verified THEN password_hash ELSE NULL END,
+                email_verified = true,
+                email_verify_token_hash = NULL, email_verify_expires = NULL
+         WHERE id = $2 RETURNING *`,
         [googleId, user.id]
       );
       user = updateResult.rows[0];
+    } else if (user.google_id !== googleId) {
+      return res.status(401).json({ error: 'Google sign-in failed. Please try again.' });
+    } else if (!user.email_verified) {
+      const updateResult = await pool.query('UPDATE users SET email_verified = true WHERE id = $1 RETURNING *', [user.id]);
+      user = updateResult.rows[0];
     }
 
-    const token = jwt.sign({ id: user.id, role: user.role, email: user.email }, process.env.JWT_SECRET, {
-      expiresIn: '365d',
-    });
-
-    delete user.password_hash;
-    res.json({ success: true, token, user });
+    const token = signCustomerToken(user);
+    res.json({ success: true, token, user: publicUser(user) });
   } catch (err) {
     console.error('Google login error:', err.message);
     res.status(401).json({ error: 'Google sign-in failed. Please try again.' });
@@ -729,141 +954,243 @@ router.post('/auth/google', async (req, res) => {
 // Jobseeker / Employer: email+password accounts, profile & applications
 // ---------------------------------------------------------------------------
 
-// Strips password_hash before a user row goes out over the wire.
+// Strips secrets before a user row goes out over the wire.
 function publicUser(user) {
   if (!user) return null;
-  const { password_hash, ...safe } = user;
+  const { password_hash, email_verify_token_hash, email_verify_expires, ...safe } = user;
   return safe;
 }
 
-// Requires a valid customer (jobseeker/employer) token.
-function requireUser(req, res, next) {
-  const authHeader = req.headers.authorization || '';
-  const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7) : null;
+// Requires a valid customer (jobseeker/employer) token AND an account that
+// still exists and is not suspended (checked on every request, so suspending
+// or deleting an account logs that person out immediately).
+async function requireUser(req, res, next) {
+  const token = bearerToken(req);
   if (!token) return res.status(401).json({ error: 'Please log in to continue.' });
+  let payload;
   try {
-    req.user = jwt.verify(token, process.env.JWT_SECRET);
-    next();
+    payload = verifyCustomerToken(token);
   } catch (err) {
     return res.status(401).json({ error: 'Invalid or expired session. Please log in again.' });
+  }
+  try {
+    const { rows } = await pool.query('SELECT id, role, is_suspended, email_verified FROM users WHERE id = $1', [payload.id]);
+    const u = rows[0];
+    if (!u) return res.status(401).json({ error: 'Account no longer exists.' });
+    if (u.is_suspended) return res.status(403).json({ error: 'This account has been suspended. Please contact NextStep Immigration for help.' });
+    if (emailVerificationRequired() && !u.email_verified) {
+      return res.status(403).json({ error: 'Please confirm your email address first — check your inbox.', verificationRequired: true });
+    }
+    req.user = { id: u.id, role: u.role, email: payload.email };
+    next();
+  } catch (err) {
+    console.error('Auth check error:', err.message);
+    return res.status(500).json({ error: 'Could not verify your session. Please try again.' });
   }
 }
 
 // Attaches req.user if a valid token is present, but never blocks the
 // request — this is what lets someone apply/inquire WITHOUT an account,
 // while still linking the record to their profile if they happen to be
-// logged in.
-function optionalUser(req, res, next) {
-  const authHeader = req.headers.authorization || '';
-  const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7) : null;
-  if (token) {
-    try { req.user = jwt.verify(token, process.env.JWT_SECRET); } catch (err) { /* ignore, stay anonymous */ }
-  }
+// logged in (and their account is active).
+async function optionalUser(req, res, next) {
+  const token = bearerToken(req);
+  if (!token) return next();
+  try {
+    const payload = verifyCustomerToken(token);
+    const { rows } = await pool.query('SELECT id, role, is_suspended FROM users WHERE id = $1', [payload.id]);
+    if (rows[0] && !rows[0].is_suspended) req.user = { id: rows[0].id, role: rows[0].role, email: payload.email };
+  } catch (err) { /* ignore, stay anonymous */ }
   next();
 }
 
-router.post('/auth/jobseeker/signup', async (req, res) => {
-  const { first_name, last_name, email, phone, job_title, password, industries } = req.body;
+function validatePassword(password) {
+  if (typeof password !== 'string' || password.length < MIN_PASSWORD_LENGTH) {
+    return `Password must be at least ${MIN_PASSWORD_LENGTH} characters.`;
+  }
+  if (password.length > 128) return 'Password is too long (max 128 characters).';
+  return null;
+}
+
+// Creates the account (or replaces an abandoned, never-verified one) and
+// either logs the person in or sends the confirmation email.
+async function finishSignup(res, email, insertSql, insertParams) {
+  const { rows: existing } = await pool.query(
+    'SELECT id, email_verified, email_verify_expires, google_id FROM users WHERE LOWER(email) = $1',
+    [email]
+  );
+  if (existing.length) {
+    const ex = existing[0];
+    const abandoned = !ex.email_verified && !ex.google_id &&
+      (!ex.email_verify_expires || new Date(ex.email_verify_expires).getTime() < Date.now());
+    if (!abandoned) {
+      return res.status(409).json({ error: 'An account with this email already exists. Please log in instead.' });
+    }
+    // Someone registered this address before but never confirmed it — free it up.
+    await pool.query('DELETE FROM users WHERE id = $1 AND email_verified = false', [ex.id]);
+  }
+
+  const mustVerify = emailVerificationRequired();
+  const { rows } = await pool.query(insertSql, [...insertParams, !mustVerify]);
+  const user = rows[0];
+
+  if (mustVerify) {
+    try {
+      await sendVerificationEmail(user);
+    } catch (e) {
+      console.error('Verification email failed:', e.message);
+      await pool.query('DELETE FROM users WHERE id = $1', [user.id]);
+      return res.status(502).json({ error: 'We could not send the confirmation email. Please check the address and try again.' });
+    }
+    return res.status(201).json({
+      success: true,
+      verificationRequired: true,
+      message: `Almost done! We sent a confirmation link to ${user.email}. Click it to activate your account, then log in.`,
+    });
+  }
+
+  const token = signCustomerToken(user);
+  return res.status(201).json({ success: true, token, user: publicUser(user) });
+}
+
+router.post('/auth/jobseeker/signup', limitSignup, async (req, res) => {
+  const { first_name, last_name, phone, job_title, password, industries } = req.body || {};
+  const email = normalizeEmail(req.body && req.body.email);
 
   if (!first_name || !last_name || !email || !password) {
     return res.status(400).json({ error: 'First name, last name, email, and password are required.' });
   }
-  if (password.length < 6) {
-    return res.status(400).json({ error: 'Password must be at least 6 characters.' });
-  }
+  if (!isValidEmail(email)) return res.status(400).json({ error: 'Please enter a valid email address.' });
+  const pwErr = validatePassword(password);
+  if (pwErr) return res.status(400).json({ error: pwErr });
+  const lenErr = tooLong([['First name', first_name, 100], ['Last name', last_name, 100], ['Phone', phone, 40], ['Job title', job_title, 150]]);
+  if (lenErr) return res.status(400).json({ error: lenErr });
   if (!process.env.JWT_SECRET) {
     return res.status(500).json({ error: 'Account system is not configured on the server.' });
   }
 
   try {
-    const { rows: existing } = await pool.query('SELECT id FROM users WHERE email = $1', [email]);
-    if (existing.length) {
-      return res.status(409).json({ error: 'An account with this email already exists. Please log in instead.' });
-    }
+    const passwordHash = await bcrypt.hash(password, 12);
+    const fullName = `${String(first_name).trim()} ${String(last_name).trim()}`.trim();
+    const safeIndustries = Array.isArray(industries) ? industries.filter((i) => typeof i === 'string').slice(0, 30).map((i) => i.slice(0, 80)) : [];
 
-    const passwordHash = await bcrypt.hash(password, 10);
-    const fullName = `${first_name} ${last_name}`.trim();
-
-    const { rows } = await pool.query(
-      `INSERT INTO users (role, email, password_hash, full_name, phone, job_title, industries, created_at)
-       VALUES ('jobseeker', $1, $2, $3, $4, $5, $6, NOW())
+    await finishSignup(res, email,
+      `INSERT INTO users (role, email, password_hash, full_name, phone, job_title, industries, email_verified, created_at)
+       VALUES ('jobseeker', $1, $2, $3, $4, $5, $6, $7, NOW())
        RETURNING *`,
-      [email, passwordHash, fullName, phone || null, job_title || null, JSON.stringify(industries || [])]
+      [email, passwordHash, fullName, phone || null, job_title || null, JSON.stringify(safeIndustries)]
     );
-    const user = rows[0];
-    const token = jwt.sign({ id: user.id, role: user.role, email: user.email }, process.env.JWT_SECRET, { expiresIn: '365d' });
-
-    res.status(201).json({ success: true, token, user: publicUser(user) });
   } catch (err) {
     console.error('Jobseeker signup error:', err.message);
+    if (err.code === '23505') return res.status(409).json({ error: 'An account with this email already exists. Please log in instead.' });
     res.status(500).json({ error: 'Could not create your account. Please try again.' });
   }
 });
 
-router.post('/auth/employer/signup', async (req, res) => {
-  const { company_name, contact_name, email, phone, headcount, password, industries } = req.body;
+router.post('/auth/employer/signup', limitSignup, async (req, res) => {
+  const { company_name, contact_name, phone, headcount, password, industries } = req.body || {};
+  const email = normalizeEmail(req.body && req.body.email);
 
   if (!company_name || !contact_name || !email || !password) {
     return res.status(400).json({ error: 'Company name, contact name, email, and password are required.' });
   }
-  if (password.length < 6) {
-    return res.status(400).json({ error: 'Password must be at least 6 characters.' });
-  }
+  if (!isValidEmail(email)) return res.status(400).json({ error: 'Please enter a valid email address.' });
+  const pwErr = validatePassword(password);
+  if (pwErr) return res.status(400).json({ error: pwErr });
+  const lenErr = tooLong([['Company name', company_name, 200], ['Contact name', contact_name, 150], ['Phone', phone, 40]]);
+  if (lenErr) return res.status(400).json({ error: lenErr });
   if (!process.env.JWT_SECRET) {
     return res.status(500).json({ error: 'Account system is not configured on the server.' });
   }
 
-  const toIntOrNull = (v) => (v === undefined || v === null || v === '' ? null : parseInt(v, 10));
+  const toIntOrNull = (v) => {
+    if (v === undefined || v === null || v === '') return null;
+    const n = parseInt(v, 10);
+    return Number.isFinite(n) && n >= 0 && n <= 1000000 ? n : null;
+  };
 
   try {
-    const { rows: existing } = await pool.query('SELECT id FROM users WHERE email = $1', [email]);
-    if (existing.length) {
-      return res.status(409).json({ error: 'An account with this email already exists. Please log in instead.' });
-    }
+    const passwordHash = await bcrypt.hash(password, 12);
+    const safeIndustries = Array.isArray(industries) ? industries.filter((i) => typeof i === 'string').slice(0, 30).map((i) => i.slice(0, 80)) : [];
 
-    const passwordHash = await bcrypt.hash(password, 10);
-
-    const { rows } = await pool.query(
-      `INSERT INTO users (role, email, password_hash, company_name, contact_name, phone, headcount, industries, created_at)
-       VALUES ('employer', $1, $2, $3, $4, $5, $6, $7, NOW())
+    await finishSignup(res, email,
+      `INSERT INTO users (role, email, password_hash, company_name, contact_name, phone, headcount, industries, email_verified, created_at)
+       VALUES ('employer', $1, $2, $3, $4, $5, $6, $7, $8, NOW())
        RETURNING *`,
-      [email, passwordHash, company_name, contact_name, phone || null, toIntOrNull(headcount), JSON.stringify(industries || [])]
+      [email, passwordHash, company_name, contact_name, phone || null, toIntOrNull(headcount), JSON.stringify(safeIndustries)]
     );
-    const user = rows[0];
-    const token = jwt.sign({ id: user.id, role: user.role, email: user.email }, process.env.JWT_SECRET, { expiresIn: '365d' });
-
-    res.status(201).json({ success: true, token, user: publicUser(user) });
   } catch (err) {
     console.error('Employer signup error:', err.message);
+    if (err.code === '23505') return res.status(409).json({ error: 'An account with this email already exists. Please log in instead.' });
     res.status(500).json({ error: 'Could not create your account. Please try again.' });
   }
 });
 
-router.post('/auth/login', async (req, res) => {
-  const { email, password } = req.body;
-  if (!email || !password) {
+// Link from the confirmation email.
+router.get('/auth/verify-email', async (req, res) => {
+  const token = typeof req.query.token === 'string' ? req.query.token : '';
+  res.set('Cache-Control', 'no-store');
+  if (!/^[a-f0-9]{64}$/.test(token)) return res.redirect(302, '/employee?verified=invalid');
+  try {
+    const { rows } = await pool.query(
+      `UPDATE users SET email_verified = true, email_verify_token_hash = NULL, email_verify_expires = NULL
+       WHERE email_verify_token_hash = $1 AND email_verify_expires > NOW()
+       RETURNING id`,
+      [hashToken(token)]
+    );
+    res.redirect(302, rows.length ? '/employee?verified=1' : '/employee?verified=invalid');
+  } catch (err) {
+    console.error('Verify email error:', err.message);
+    res.redirect(302, '/employee?verified=invalid');
+  }
+});
+
+// Sends a fresh confirmation link. Always answers the same way so it can't be
+// used to find out which emails have accounts.
+router.post('/auth/resend-verification', limitResendVerify, async (req, res) => {
+  const email = normalizeEmail(req.body && req.body.email);
+  const generic = { success: true, message: 'If that account is waiting for confirmation, a new link is on its way. Check your inbox and spam folder.' };
+  if (!isValidEmail(email) || !emailVerificationRequired()) return res.json(generic);
+  try {
+    const { rows } = await pool.query('SELECT * FROM users WHERE LOWER(email) = $1 AND email_verified = false', [email]);
+    if (rows[0]) await sendVerificationEmail(rows[0]);
+  } catch (err) {
+    console.error('Resend verification error:', err.message);
+  }
+  res.json(generic);
+});
+
+router.post('/auth/login', limitLoginByIp, limitLoginByEmail, async (req, res) => {
+  const { password } = req.body || {};
+  const email = normalizeEmail(req.body && req.body.email);
+  if (!email || !password || typeof password !== 'string') {
     return res.status(400).json({ error: 'Email and password are required.' });
   }
   if (!process.env.JWT_SECRET) {
     return res.status(500).json({ error: 'Account system is not configured on the server.' });
   }
+  if (password.length > 128) return res.status(401).json({ error: 'Invalid email or password.' });
 
   try {
-    const { rows } = await pool.query('SELECT * FROM users WHERE email = $1', [email]);
+    const { rows } = await pool.query('SELECT * FROM users WHERE LOWER(email) = $1 LIMIT 1', [email]);
     const user = rows[0];
 
-    if (!user || !user.password_hash) {
+    // Always run bcrypt so response time doesn't reveal whether the email exists.
+    const valid = await bcrypt.compare(password, (user && user.password_hash) || DUMMY_BCRYPT_HASH);
+    if (!user || !user.password_hash || !valid) {
       return res.status(401).json({ error: 'Invalid email or password.' });
     }
     if (user.is_suspended) {
       return res.status(403).json({ error: 'This account has been suspended. Please contact NextStep Immigration for help.' });
     }
-    const valid = await bcrypt.compare(password, user.password_hash);
-    if (!valid) {
-      return res.status(401).json({ error: 'Invalid email or password.' });
+    if (emailVerificationRequired() && !user.email_verified) {
+      return res.status(403).json({
+        error: 'Please confirm your email address first — we sent you a link when you signed up.',
+        verificationRequired: true,
+      });
     }
 
-    const token = jwt.sign({ id: user.id, role: user.role, email: user.email }, process.env.JWT_SECRET, { expiresIn: '365d' });
+    const token = signCustomerToken(user);
     res.json({ success: true, token, user: publicUser(user) });
   } catch (err) {
     console.error('Login error:', err.message);
@@ -918,6 +1245,13 @@ router.get('/auth/profile', requireUser, async (req, res) => {
 });
 
 router.put('/auth/profile', requireUser, async (req, res) => {
+  const lenErr = tooLong([
+    ['Full name', req.body && req.body.full_name, 200], ['Phone', req.body && req.body.phone, 40],
+    ['Job title', req.body && req.body.job_title, 150], ['Headline', req.body && req.body.headline, 220],
+    ['Bio', req.body && req.body.bio, 3000], ['Location', req.body && req.body.location, 150],
+    ['Company name', req.body && req.body.company_name, 200], ['Contact name', req.body && req.body.contact_name, 150],
+  ]);
+  if (lenErr) return res.status(400).json({ error: lenErr });
   try {
     const { rows: userRows } = await pool.query('SELECT * FROM users WHERE id = $1', [req.user.id]);
     const user = userRows[0];
@@ -960,7 +1294,7 @@ router.put('/auth/profile', requireUser, async (req, res) => {
 
 // Profile photo upload — separate endpoint so the rest of the profile form
 // can stay a plain JSON PUT.
-router.post('/auth/profile/avatar', requireUser, (req, res) => {
+router.post('/auth/profile/avatar', requireUser, limitAvatar, (req, res) => {
   avatarUpload(req, res, async (uploadErr) => {
     if (uploadErr) {
       const message = uploadErr.code === 'LIMIT_FILE_SIZE'
@@ -1006,11 +1340,12 @@ router.get('/messages', requireUser, async (req, res) => {
   }
 });
 
-router.post('/messages', requireUser, async (req, res) => {
-  const { message } = req.body;
-  if (!message || !message.trim()) {
+router.post('/messages', requireUser, limitMessages, async (req, res) => {
+  const { message } = req.body || {};
+  if (!message || typeof message !== 'string' || !message.trim()) {
     return res.status(400).json({ error: 'Message cannot be empty.' });
   }
+  if (message.length > 5000) return res.status(400).json({ error: 'Message is too long (max 5000 characters).' });
   try {
     const { rows } = await pool.query(
       `INSERT INTO customer_messages (user_id, sender, message) VALUES ($1, 'customer', $2) RETURNING *`,
@@ -1026,12 +1361,16 @@ router.post('/messages', requireUser, async (req, res) => {
 // ---------------------------------------------------------------------------
 // Public: contact form
 // ---------------------------------------------------------------------------
-router.post('/contact', async (req, res) => {
-  const { name, email, phone, message } = req.body;
+router.post('/contact', limitContact, async (req, res) => {
+  const { name, phone, message } = req.body || {};
+  const email = typeof (req.body && req.body.email) === 'string' ? req.body.email.trim() : '';
 
   if (!name || !email || !message) {
     return res.status(400).json({ error: 'Name, email, and message are required.' });
   }
+  if (!isValidEmail(email)) return res.status(400).json({ error: 'Please enter a valid email address.' });
+  const lenErr = tooLong([['Name', name, 200], ['Phone', phone, 40], ['Message', message, 5000]]);
+  if (lenErr) return res.status(400).json({ error: lenErr });
 
   try {
     const result = await pool.query(
@@ -1058,14 +1397,14 @@ router.post('/contact', async (req, res) => {
 // ---------------------------------------------------------------------------
 router.get('/events', async (req, res) => {
   try {
-    const result = await pool.query(
+    const rows = await cachedPublic('events', async () => (await pool.query(
       `SELECT id, title, subtitle, description, location, event_date, event_time,
               image_url, badge_label, cta_label, cta_link
        FROM events
        WHERE is_active = true
        ORDER BY display_order ASC, event_date ASC NULLS LAST, created_at ASC`
-    );
-    res.json(result.rows);
+    )).rows);
+    res.json(rows);
   } catch (err) {
     console.error('Fetch public events error:', err.message);
     res.status(500).json({ error: 'Could not load events.' });
@@ -1077,14 +1416,14 @@ router.get('/events', async (req, res) => {
 // ---------------------------------------------------------------------------
 router.get('/destinations', async (req, res) => {
   try {
-    const result = await pool.query(
+    const rows = await cachedPublic('destinations', async () => (await pool.query(
       `SELECT id, country, flag_emoji, title, description, rating,
               image_url, cta_label, cta_link
        FROM destinations
        WHERE is_active = true
        ORDER BY display_order ASC, created_at ASC`
-    );
-    res.json(result.rows);
+    )).rows);
+    res.json(rows);
   } catch (err) {
     console.error('Fetch public destinations error:', err.message);
     res.status(500).json({ error: 'Could not load destinations.' });
@@ -1096,13 +1435,13 @@ router.get('/destinations', async (req, res) => {
 // ---------------------------------------------------------------------------
 router.get('/success-stories', async (req, res) => {
   try {
-    const result = await pool.query(
+    const rows = await cachedPublic('success-stories', async () => (await pool.query(
       `SELECT id, client_name, destination, visa_type, title, story, image_url
        FROM success_stories
        WHERE is_active = true
        ORDER BY display_order ASC, created_at DESC`
-    );
-    res.json(result.rows);
+    )).rows);
+    res.json(rows);
   } catch (err) {
     console.error('Fetch public success stories error:', err.message);
     res.status(500).json({ error: 'Could not load success stories.' });
@@ -1114,8 +1453,8 @@ router.get('/success-stories', async (req, res) => {
 // ---------------------------------------------------------------------------
 router.get('/settings', async (req, res) => {
   try {
-    const result = await pool.query('SELECT key, value FROM site_settings');
-    const settings = result.rows.reduce((acc, r) => ({ ...acc, [r.key]: r.value }), {});
+    const rows = await cachedPublic('settings', async () => (await pool.query('SELECT key, value FROM site_settings')).rows);
+    const settings = rows.reduce((acc, r) => ({ ...acc, [r.key]: r.value }), {});
     res.json({
       whatsapp_enabled: settings.whatsapp_enabled === 'true',
       whatsapp_number: settings.whatsapp_number || '',
@@ -1132,7 +1471,7 @@ router.get('/settings', async (req, res) => {
 // ---------------------------------------------------------------------------
 // Public: student application (with certificate uploads to Cloudinary)
 // ---------------------------------------------------------------------------
-router.post('/student-application', (req, res) => {
+router.post('/student-application', limitApplications, (req, res) => {
   certificateUpload(req, res, async (uploadErr) => {
     if (uploadErr) {
       console.error('Upload error:', uploadErr.message);
@@ -1142,10 +1481,20 @@ router.post('/student-application', (req, res) => {
       return res.status(400).json({ error: message });
     }
 
-    const b = req.body;
+    const b = req.body || {};
     if (!b.full_name || !b.email) {
       return res.status(400).json({ error: 'Full name and email are required.' });
     }
+    b.email = String(b.email).trim();
+    if (!isValidEmail(b.email)) return res.status(400).json({ error: 'Please enter a valid email address.' });
+    const lenErr = tooLong([
+      ['Full name', b.full_name, 200], ['Phone', b.phone, 40],
+      ['SSC board', b.ssc_board, 120], ['HSC board', b.hsc_board, 120],
+      ['Honours subject', b.honours_subject, 200], ['Honours institution', b.honours_institution, 200], ['Honours result', b.honours_result, 60],
+      ["Master's subject", b.masters_subject, 200], ["Master's institution", b.masters_institution, 200], ["Master's result", b.masters_result, 60],
+      ['IELTS score', b.ielts_score, 20], ['IELTS test date', b.ielts_test_date, 20],
+    ]);
+    if (lenErr) return res.status(400).json({ error: lenErr });
 
     const files = req.files || {};
     const urlOf = (field) => (files[field] && files[field][0] ? files[field][0].path : null);
@@ -1191,7 +1540,7 @@ router.post('/student-application', (req, res) => {
 // ---------------------------------------------------------------------------
 // Public: jobseeker application (with resume upload to Cloudinary)
 // ---------------------------------------------------------------------------
-router.post('/jobseeker-application', optionalUser, (req, res) => {
+router.post('/jobseeker-application', limitApplications, optionalUser, (req, res) => {
   resumeUpload(req, res, async (uploadErr) => {
     if (uploadErr) {
       console.error('Resume upload error:', uploadErr.message);
@@ -1201,12 +1550,16 @@ router.post('/jobseeker-application', optionalUser, (req, res) => {
       return res.status(400).json({ error: message });
     }
 
-    const b = req.body;
+    const b = req.body || {};
     if (!b.full_name || !b.email) {
       return res.status(400).json({ error: 'Full name and email are required.' });
     }
+    b.email = String(b.email).trim();
+    if (!isValidEmail(b.email)) return res.status(400).json({ error: 'Please enter a valid email address.' });
+    const lenErr = tooLong([['Full name', b.full_name, 200], ['Phone', b.phone, 40], ['Country', b.country, 100], ['Field', b.field, 150], ['Message', b.message, 5000]]);
+    if (lenErr) return res.status(400).json({ error: lenErr });
 
-    const toIntOrNull = (v) => (v === undefined || v === null || v === '' ? null : parseInt(v, 10));
+    const toIntOrNull = (v) => { if (v === undefined || v === null || v === '') return null; const n = parseInt(v, 10); return Number.isFinite(n) && n >= 0 && n <= 80 ? n : null; };
     const resumeUrl = req.file ? req.file.path : null;
 
     try {
@@ -1240,14 +1593,18 @@ router.post('/jobseeker-application', optionalUser, (req, res) => {
 // ---------------------------------------------------------------------------
 // Public: employer inquiry (staffing request, no file upload)
 // ---------------------------------------------------------------------------
-router.post('/employer-inquiry', optionalUser, async (req, res) => {
-  const { company_name, contact_name, email, phone, industry, headcount, message } = req.body;
+router.post('/employer-inquiry', limitApplications, optionalUser, async (req, res) => {
+  const { company_name, contact_name, phone, industry, headcount, message } = req.body || {};
+  const email = typeof (req.body && req.body.email) === 'string' ? req.body.email.trim() : '';
 
   if (!company_name || !contact_name || !email || !message) {
     return res.status(400).json({ error: 'Company name, contact name, email, and message are required.' });
   }
+  if (!isValidEmail(email)) return res.status(400).json({ error: 'Please enter a valid email address.' });
+  const lenErr = tooLong([['Company name', company_name, 200], ['Contact name', contact_name, 150], ['Phone', phone, 40], ['Industry', industry, 150], ['Message', message, 5000]]);
+  if (lenErr) return res.status(400).json({ error: lenErr });
 
-  const toIntOrNull = (v) => (v === undefined || v === null || v === '' ? null : parseInt(v, 10));
+  const toIntOrNull = (v) => { if (v === undefined || v === null || v === '') return null; const n = parseInt(v, 10); return Number.isFinite(n) && n >= 0 && n <= 1000000 ? n : null; };
 
   try {
     const result = await pool.query(
@@ -1286,9 +1643,15 @@ router.get('/admin/jobseeker-applications', requireAdmin, async (req, res) => {
   }
 });
 
+// Same values the admin panel's dropdown offers.
+const VALID_JOB_STATUSES = ['pending', 'reviewed', 'contacted', 'closed'];
+
 router.patch('/admin/jobseeker-applications/:id/status', requireAdmin, async (req, res) => {
+  const { status } = req.body || {};
+  if (!VALID_JOB_STATUSES.includes(status)) {
+    return res.status(400).json({ error: `Status must be one of: ${VALID_JOB_STATUSES.join(', ')}` });
+  }
   try {
-    const { status } = req.body;
     const result = await pool.query(
       'UPDATE jobseeker_applications SET status = $1 WHERE id = $2 RETURNING *',
       [status, req.params.id]
@@ -1333,14 +1696,22 @@ function jobApplyThrottle(req, res, next) {
   jobApplyHits.set(ip, hits);
   next();
 }
+// Perf: forget old IPs so this map can't grow forever.
+setInterval(() => {
+  const cutoff = Date.now() - 10 * 60 * 1000;
+  for (const [ip, hits] of jobApplyHits) {
+    const recent = hits.filter((t) => t > cutoff);
+    if (recent.length) jobApplyHits.set(ip, recent); else jobApplyHits.delete(ip);
+  }
+}, 5 * 60 * 1000).unref();
 
 router.get('/job-posts', async (req, res) => {
   try {
-    const result = await pool.query(
+    const rows = await cachedPublic('job-posts', async () => (await pool.query(
       `SELECT id, title, location, job_type, salary, description, created_at
          FROM job_posts WHERE is_active = true ORDER BY created_at DESC`
-    );
-    res.json(result.rows);
+    )).rows);
+    res.json(rows);
   } catch (err) {
     console.error('Fetch job posts error:', err.message);
     res.status(500).json({ error: 'Could not load job posts.' });
@@ -1479,8 +1850,11 @@ router.get('/admin/employer-inquiries', requireAdmin, async (req, res) => {
 });
 
 router.patch('/admin/employer-inquiries/:id/status', requireAdmin, async (req, res) => {
+  const { status } = req.body || {};
+  if (!VALID_JOB_STATUSES.includes(status)) {
+    return res.status(400).json({ error: `Status must be one of: ${VALID_JOB_STATUSES.join(', ')}` });
+  }
   try {
-    const { status } = req.body;
     const result = await pool.query(
       'UPDATE employer_inquiries SET status = $1 WHERE id = $2 RETURNING *',
       [status, req.params.id]
@@ -1609,7 +1983,8 @@ router.get('/admin/users', requireAdmin, async (req, res) => {
     }
     const { rows } = await pool.query(
       `SELECT id, role, email, full_name, phone, job_title, industries,
-              company_name, contact_name, headcount, google_id IS NOT NULL AS has_google, created_at
+              company_name, contact_name, headcount, google_id IS NOT NULL AS has_google,
+              email_verified, is_suspended, created_at
        FROM users ${where} ORDER BY created_at DESC`,
       params
     );
@@ -1623,7 +1998,7 @@ router.get('/admin/users', requireAdmin, async (req, res) => {
 router.get('/admin/users/:id', requireAdmin, async (req, res) => {
   try {
     const { rows: userRows } = await pool.query(
-      'SELECT id, role, email, full_name, phone, job_title, industries, company_name, contact_name, headcount, created_at FROM users WHERE id = $1',
+      'SELECT id, role, email, full_name, phone, job_title, industries, company_name, contact_name, headcount, email_verified, is_suspended, created_at FROM users WHERE id = $1',
       [req.params.id]
     );
     const user = userRows[0];
@@ -1682,7 +2057,7 @@ router.put('/admin/users/:id', requireAdmin, async (req, res) => {
       ]
     );
     if (!rows[0]) return res.status(404).json({ error: 'Account not found.' });
-    res.json({ success: true, user: rows[0] });
+    res.json({ success: true, user: publicUser(rows[0]) });
   } catch (err) {
     console.error('Admin user update error:', err.message);
     res.status(500).json({ error: 'Could not update this account.' });
@@ -1849,6 +2224,18 @@ router.get('/admin/export-applications', requireAdmin, async (req, res) => {
   }
 });
 
+
+// Only allow normal links in admin-entered buttons (blocks "javascript:" etc.).
+function safeLink(v) {
+  if (typeof v !== 'string') return null;
+  const t = v.trim();
+  if (!t) return null;
+  if (/^(https?:\/\/|mailto:|tel:|\/|#)/i.test(t) && !/^\/\//.test(t)) return t.slice(0, 2000);
+  if (/^\/\//.test(t)) return ('https:' + t).slice(0, 2000);
+  if (/^[a-z][a-z0-9+.-]*:/i.test(t)) return null; // any other scheme (javascript:, data:, ...)
+  return 'https://' + t.slice(0, 2000);              // "example.com/page" -> https link
+}
+
 // ---------------------------------------------------------------------------
 // Admin (protected): upcoming events management
 // ---------------------------------------------------------------------------
@@ -1895,7 +2282,7 @@ router.post('/admin/events', requireAdmin, (req, res) => {
           imageUrl,
           b.badge_label || null,
           b.cta_label || 'Learn more',
-          b.cta_link || null,
+          safeLink(b.cta_link),
           b.is_active === undefined ? true : b.is_active === 'true' || b.is_active === true,
           Number.isFinite(Number(b.display_order)) ? Number(b.display_order) : 0,
         ]
@@ -1945,7 +2332,7 @@ router.put('/admin/events/:id', requireAdmin, (req, res) => {
           imageUrl,
           b.badge_label || null,
           b.cta_label || 'Learn more',
-          b.cta_link || null,
+          safeLink(b.cta_link),
           b.is_active === undefined ? true : b.is_active === 'true' || b.is_active === true,
           Number.isFinite(Number(b.display_order)) ? Number(b.display_order) : 0,
           req.params.id,
@@ -2028,7 +2415,7 @@ router.post('/admin/destinations', requireAdmin, (req, res) => {
           b.rating === '' || b.rating === undefined ? null : Number(b.rating),
           imageUrl,
           b.cta_label || 'View tour',
-          b.cta_link || null,
+          safeLink(b.cta_link),
           b.is_active === undefined ? true : b.is_active === 'true' || b.is_active === true,
           Number.isFinite(Number(b.display_order)) ? Number(b.display_order) : 0,
         ]
@@ -2076,7 +2463,7 @@ router.put('/admin/destinations/:id', requireAdmin, (req, res) => {
           b.rating === '' || b.rating === undefined ? null : Number(b.rating),
           imageUrl,
           b.cta_label || 'View tour',
-          b.cta_link || null,
+          safeLink(b.cta_link),
           b.is_active === undefined ? true : b.is_active === 'true' || b.is_active === true,
           Number.isFinite(Number(b.display_order)) ? Number(b.display_order) : 0,
           req.params.id,
