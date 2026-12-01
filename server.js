@@ -22,7 +22,7 @@ app.disable('x-powered-by');
 // One address for the whole site: nextstep-immigration.com -> www.
 // (Good for Google: no duplicate site.) Change/disable with CANONICAL_HOST.
 // ---------------------------------------------------------------------------
-const CANONICAL_HOST = (process.env.CANONICAL_HOST || 'www.nextstep-immigration.com').toLowerCase();
+const CANONICAL_HOST = (process.env.CANONICAL_HOST || 'off').toLowerCase();
 const APEX_HOST = CANONICAL_HOST.replace(/^www\./, '');
 app.use((req, res, next) => {
   const host = String(req.headers.host || '').toLowerCase().split(':')[0];
